@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from claude_panel_tray import Tray
 from claude_browser_cleanup import show_browser_cleanup
@@ -62,7 +62,7 @@ class Panel:
         self.messages = queue.Queue()
         self.busy = False
         root.title(TITLE)
-        root.geometry('490x423')
+        root.geometry('490x446')
         root.resizable(False, False)
         root.configure(bg='#101820')
         style = ttk.Style(root)
@@ -75,7 +75,13 @@ class Panel:
         style.map('Project.TCombobox', fieldbackground=[('readonly', '#24323D')], foreground=[('readonly', '#E2EAF0')])
         body = tk.Frame(root, bg='#101820')
         body.pack(fill='both', expand=True, padx=24, pady=(20, 14))
-        self.label(body, '本机 CLI  ·  网络切换助手', '#81DBC9', 10).pack(anchor='w')
+        top = tk.Frame(body, bg='#101820')
+        top.pack(fill='x')
+        self.label(top, '本机 CLI  ·  网络切换助手', '#81DBC9', 10).pack(side='left')
+        self.threshold_button = ttk.Button(top, style='Quiet.TButton', command=self.edit_threshold)
+        self.threshold_button.pack(side='right')
+        self.threshold = gate.load_threshold()
+        self.render_threshold()
         self.label(body, 'Claude Code', '#F3F6F8', 26, bold=True).pack(anchor='w', pady=(2, 10))
         card = tk.Frame(body, bg='#1B2731', padx=13, pady=10)
         card.pack(fill='x')
@@ -129,6 +135,28 @@ class Panel:
         root.after(100, self.poll)
         self.work('status')
 
+    def render_threshold(self):
+        self.threshold_button.configure(text=f'评分阈值 > {self.threshold}')
+
+    def edit_threshold(self):
+        if self.busy:
+            return
+        value = simpledialog.askinteger('评分阈值', '输入 0–100 的整数。评分必须严格大于此值才通过。\n默认 80；设为 100 时不会自动放行。', initialvalue=self.threshold, minvalue=0, maxvalue=100, parent=self.root)
+        if value is None or value == self.threshold:
+            return
+        if value < 50 and not messagebox.askyesno(
+            '低阈值警告',
+            f'将评分阈值设为 {value} 会比默认设置放行更多低分出口。\n第三方评分不代表 Anthropic 的实际判定。确定保存这个阈值吗？',
+            icon='warning', default='no', parent=self.root):
+            return
+        try:
+            gate.save_threshold(value)
+        except OSError as exc:
+            self.show('未能保存评分阈值', str(exc), '#FFBB9E')
+            return
+        self.threshold = value
+        self.render_threshold()
+
     def render_projects(self, index):
         self.project_select.configure(values=[f'{i + 1}. {p["name"]}' for i, p in enumerate(self.projects)])
         if 0 <= index < len(self.projects):
@@ -141,7 +169,7 @@ class Panel:
 
     def update_controls(self):
         selected = 0 <= self.project_select.current() < len(self.projects)
-        for button, blocked in [(self.start, not selected), (self.dropdown, False), (self.stop, False), (self.refresh, False), (self.add, bool(self.project_error)), (self.remove, not selected)]:
+        for button, blocked in [(self.start, not selected), (self.dropdown, False), (self.stop, False), (self.refresh, False), (self.threshold_button, False), (self.add, bool(self.project_error)), (self.remove, not selected)]:
             button.state(['disabled' if self.busy or blocked else '!disabled'])
         self.project_select.configure(state='disabled' if self.busy else 'readonly')
 
@@ -220,9 +248,9 @@ class Panel:
         self.update_controls()
         text = {'launch': '正在检测网页与 CLI 出口…', 'web_check': '正在检测网页出口…', 'cli_check': '正在检测 CLI 的 API 出口…', 'stop': '正在结束 CLI 并复查连接…', 'status': '正在检查本机 CLI…'}[kind]
         self.show(text, '请等检查完成。', '#B7D7EA')
-        threading.Thread(target=self.worker, args=(kind, project), daemon=True).start()
+        threading.Thread(target=self.worker, args=(kind, project, self.threshold), daemon=True).start()
 
-    def worker(self, kind, project=None):
+    def worker(self, kind, project=None, threshold=None):
         try:
             if kind in ('launch', 'web_check', 'cli_check'):
                 checks = {'launch': [('网页', gate.check), ('CLI API', gate.check_cli)],
@@ -230,7 +258,7 @@ class Panel:
                 results = []
                 for label, probe in checks:
                     try:
-                        score, country = probe()
+                        score, country = probe(threshold=threshold)
                     except Exception as exc:
                         reason = str(exc) if isinstance(exc, ValueError) else '检测超时、网络异常或评分无效。'
                         title = f'{label} 检测未通过'

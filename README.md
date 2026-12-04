@@ -1,27 +1,50 @@
 # Claude Code Toolkit for Windows
 
-一个独立的 Windows 小控制台，用于切换工作目录、通过 PowerShell 打开 Claude Code 的项目会话列表、检查本机 CLI 连接，以及按站点清理浏览器数据。它不是 Anthropic、Net.Coffee 或各浏览器厂商的官方产品。
+一个轻量级 Windows 桌面工具，用来管理 Claude Code 项目目录、打开历史会话列表、检查当前出口 IP 的信任评分，以及清理浏览器里的 Claude 站点数据。
 
-## 启动
+> 本项目是独立开发的个人工具，与 Anthropic、Net.Coffee 及文中提到的其他第三方服务均无官方关联。
 
-1. 安装带 `tkinter` 的 Python 3，并确保 `pythonw.exe` 在 PATH 中；另外安装 Claude Code CLI，让 `claude.exe` 可通过 PATH 或用户目录下 `.local\bin\claude.exe` 找到。
-2. 下载并解压完整源码。在 PowerShell 中进入解压目录，运行 `./Launch-Panel.cmd`，或在资源管理器里双击它。
-3. 在控制台的「工作目录」中添加并命名项目。选中项目后，点「检测网络并启动」。通过检查后，新 PowerShell 会在该目录运行 `claude --resume`。不自动确认 Claude 的工作区信任提示。
+## 快速开始
 
-可分别检查网页和默认 CLI API 的出口，不必启动 CLI。多次启动可产生多个实例；「结束全部 CLI 并确认断连」会结束识别到的本机实例和子进程，不弹确认。先保存工作。它不停止浏览器、其他客户端或远程任务。
+### 1. 准备工作
+
+- **Python 3**：安装时勾选 `tcl/tk`（提供 `tkinter`），并确保 `pythonw.exe` 在 `PATH` 中。
+- **Claude Code CLI**：确保 `claude.exe` 在 `PATH` 中，或位于 `%USERPROFILE%\.local\bin\claude.exe`。
+
+### 2. 启动与使用
+
+1. 下载并解压发布包，在资源管理器里双击 `Launch-Panel.cmd`（或在 PowerShell 中运行 `.\Launch-Panel.cmd`）。
+2. 在「工作目录」中添加项目路径并填写项目名称。
+3. 选中项目，点击 **「检测网络并启动」**。两项网络检测通过后，工具会打开新的 PowerShell 窗口，在该目录下执行 `claude --resume`，显示项目会话列表。
+
+**日常使用：**
+
+- **只测网络**：主按钮右侧的菜单可以单独测试网页出口或 CLI API 出口，不启动 CLI。
+- **多开与强退**：可以同时启动多个项目。**「结束全部 CLI 并确认断连」** 会立即结束本机检测到的 Claude CLI 及其子进程，不弹二次确认，操作前请保存工作。它不会关闭网页端或其他客户端，也不会撤销服务器上的任务。
+- **工作区信任**：工具不会替你跳过 Claude 的工作区信任确认（Trust Prompt）。
 
 ## 浏览器站点清理
 
-- **不安装扩展**：在控制台点「清理浏览器」→ 勾选已检测到的浏览器 → 二次确认 → 在打开的浏览器原生设置中删除站点数据。控制台不会把打开设置误报为清理成功。
-- **Chrome / Edge**：在 `chrome://extensions` 或 `edge://extensions` 开启开发者模式，选择「加载已解压的扩展程序」，选中 `extensions/Chrome-Edge` 并保留该目录。在当前个人资料的浏览器工具栏打开扩展并二次确认，不必打开设置页。
-- **Firefox**：仓库中的扩展是未签名开发版。通过 `about:debugging#/runtime/this-firefox` 的「临时载入附加组件」选 `extensions/Firefox/manifest.json`。重启后需重新载入；持久安装需要 Mozilla 签名。可以始终选择手动模式。
+以下两种方式只处理指定的 Claude / Anthropic 本地站点数据，不删除浏览历史、保存的密码或云端聊天记录。
 
-扩展独立运行，不从桌面控制台远程触发。它不联网，不读取 Cookie 值，只在用户确认后向浏览器请求清理当前个人资料内的指定 Claude / Anthropic 域名。建议先关闭相关标签页；其他个人资料、名单以外子域以及特殊容器如仍保留数据，可在浏览器设置中处理。不会删除浏览历史、保存的密码或云端聊天；浏览器返回成功也不等同于撤销服务器端会话。
+### 方式一：免装扩展，使用浏览器原生设置
 
-## IP 评分来源与隐私
+在主面板点击 **「清理浏览器」** → 勾选检测到的浏览器 → 二次确认。工具会打开相应的站点数据设置页，由你确认删除。打开设置页不代表已经清理。
 
-感谢 **[Net.Coffee](https://net.coffee/)**（上游页面 `author` 元数据中的作者），以及其 **[Claude AI IP 检测](https://ip.net.coffee/claude/)** 服务。本站的 Trust Score 是 Net.Coffee 提供的第三方数据，不是 Claude 官方的登录、地区或风控结论。仓库没有转载其网页代码、素材、数据库或评分结果，也不声称得到授权背书。
+### 方式二：安装配套扩展，从工具栏清理
 
-仅在你主动请求网络检测时，控制台向 `claude.ai` 或 `api.anthropic.com` 的 HTTPS trace 路径查询所见出口 IP，再把这个公网 IP 发送给 Net.Coffee 的站点评分端点。不会附带 Claude 登录凭证或对话。若不希望向第三方发送 IP，请不要使用网络检测；手动打开浏览器清理设置或在浏览器中使用扩展不会执行此评分查询。站点评分端点并非本项目提供的公共 API，可能变化或限流。请遵守上游条款，不要用于批量或高频查询。
+扩展仅在本地运行，不联网，也不读取 Cookie 内容。它只在二次确认后向浏览器请求清理当前个人资料中指定域名的数据。
 
-评分缺失、出口不是公网 IPv4 或分数不高于 80 时，启动不会放行。检测结果只是一次网络路径采样；Clash 等按应用或域名分流、CLI 的单独代理和其他模型后端都可能改变它的实际出口。
+- **Chrome / Edge**：打开 `chrome://extensions` 或 `edge://extensions` → 开启**开发者模式** → 选择「加载已解压的扩展程序」→ 选中 `extensions/Chrome-Edge`。保留这个目录。清理时打开浏览器工具栏里的扩展并确认。
+- **Firefox**：仓库内是未签名开发版。打开 `about:debugging#/runtime/this-firefox` → 选择「临时载入附加组件」→ 选中 `extensions/Firefox/manifest.json`。重启后需重新载入；长期安装需要 Mozilla 签名，也可以继续用方式一。
+
+> 建议先关闭 Claude 标签页。清理本地数据不等于撤销服务器会话；其他个人资料、隔离容器或不在清理名单内的子域需要分别处理。
+
+## 网络检测与 IP 评分
+
+感谢 **[Net.Coffee](https://net.coffee/)**（上游页面标注的作者）提供 **[Claude AI IP 检测](https://ip.net.coffee/claude/)**。本工具只查询其评分，不附带该网站的代码、素材或数据库。
+
+- **检测机制**：只在主动检测时访问 `claude.ai` 或 `api.anthropic.com` 获取对应路径所见的出口公网 IP，再把这个 IP 发给 Net.Coffee 查询 Trust Score。不发送 Claude 账号凭证或对话内容。
+- **放行规则**：默认要求**公网 IPv4**、信任评分 **严格大于 80**，并通过其他风险检查。可在主窗口右上角设置 **0–100** 的整数阈值；设为 **低于 50** 时，必须先确认风险警告才会保存。设置同时用于桌面与 Shell 检测。设为 100 会阻止自动启动。调低阈值不会关闭其他检查。
+- **如何解读**：Trust Score 不是延迟、丢包率或连接稳定性，也不是 Anthropic 的官方判定。Clash 分流、CLI 的额外代理或自定义后端都可能让实际出口和探测结果不同。
+- **第三方使用**：请遵守上游条款，不要高频轮询或批量查询。如果不希望将公网 IP 发给第三方，不要执行网络检测；项目管理、停止 CLI 和浏览器清理不受影响。

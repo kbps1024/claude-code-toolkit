@@ -39,19 +39,46 @@ def get(url):
         return response.read(65536).decode('utf-8')
 
 
-def check(trace_url='https://claude.ai/cdn-cgi/trace', *, threshold=None):
-    if threshold is None:
-        threshold = load_threshold()
+def https_latency_ms(url):
+    req = Request(url, headers={'Cache-Control': 'no-cache', 'User-Agent': 'Claude-IP-Check/1.0'})
+    start = time.perf_counter()
+    with urlopen(req, timeout=6) as response:
+        if not 200 <= response.status < 300 or not response.read(1):
+            raise ValueError('HTTPS trace endpoint unavailable.')
+        return round((time.perf_counter() - start) * 1000)
+
+
+def get_risk(trace_url):
     trace = dict(line.split('=', 1) for line in get(trace_url).splitlines() if '=' in line)
     ip = ipaddress.ip_address(trace['ip'])
     if ip.version != 4 or not ip.is_global or ip.is_multicast:
         raise ValueError('No public IPv4 egress detected.')
     risk = json.loads(get(f'https://ip.net.coffee/api/iprisk/{ip}'))
-    country = risk.get('countryCode', '')
-    if not isinstance(country, str) or len(country) != 2 or not country.isascii() or not country.isalpha() or country.upper() in RESTRICTED:
-        raise ValueError('Unknown or restricted region according to the checker.')
+    if not isinstance(risk, dict):
+        raise ValueError('No valid risk data returned.')
+    return risk
+
+
+def trust_score(risk):
     score = risk.get('trust_score')
-    if type(score) not in (int, float) or not 0 <= score <= 100:
+    return score if type(score) in (int, float) and 0 <= score <= 100 else None
+
+
+def region_status(country):
+    if not isinstance(country, str) or len(country) != 2 or not country.isascii() or not country.isalpha():
+        return 'unknown'
+    return 'restricted' if country.upper() in RESTRICTED else 'allowed'
+
+
+def check(trace_url='https://claude.ai/cdn-cgi/trace', *, threshold=None):
+    if threshold is None:
+        threshold = load_threshold()
+    risk = get_risk(trace_url)
+    country = risk.get('countryCode', '')
+    if region_status(country) != "allowed":
+        raise ValueError('Unknown or restricted region according to the checker.')
+    score = trust_score(risk)
+    if score is None:
         raise ValueError('No valid trust score returned.')
     if score <= threshold:
         raise ValueError(f'Trust score {score}/100 does not exceed {threshold}.')
@@ -92,12 +119,28 @@ def main(dry_run=False):
     return 0 if dry_run else subprocess.call(resume_command(), cwd=resume_directory())
 
 
-def check_cli(*, threshold=None):
+def require_default_cli_backend():
     base = os.environ.get('ANTHROPIC_BASE_URL', '').strip().rstrip('/')
     other_backends = ('CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY')
     if (base and base.lower() != 'https://api.anthropic.com') or any(os.environ.get(k, '').lower() not in ('', '0', 'false') for k in other_backends):
         raise ValueError('A different Claude backend is configured; the default API probe would not represent it.')
-    return check('https://api.anthropic.com/cdn-cgi/trace', threshold=threshold)
+
+
+CLI_TRACE = 'https://api.anthropic.com/cdn-cgi/trace'
+
+
+def preview_cli_risk():
+    require_default_cli_backend()
+    return get_risk(CLI_TRACE)
+
+
+def preview_cli_score():
+    return trust_score(preview_cli_risk())
+
+
+def check_cli(*, threshold=None):
+    require_default_cli_backend()
+    return check(CLI_TRACE, threshold=threshold)
 
 
 def check_cli_from_shell():

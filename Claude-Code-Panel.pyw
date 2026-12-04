@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import datetime
 import importlib.util
@@ -61,8 +62,12 @@ class Panel:
         self.root = root
         self.messages = queue.Queue()
         self.busy = False
+        self.preview_running = False
+        self.previews = queue.Queue()
+        self.latencies = queue.Queue()
+        self.latency_running = False
         root.title(TITLE)
-        root.geometry('490x446')
+        root.geometry('500x478')
         root.resizable(False, False)
         root.configure(bg='#101820')
         style = ttk.Style(root)
@@ -73,7 +78,12 @@ class Panel:
             style.map(key, background=[('disabled', '#29343C'), ('active', hover)], foreground=[('disabled', '#81909B')])
         style.configure('Project.TCombobox', font=('Microsoft YaHei UI', 10), arrowsize=14, padding=6)
         style.map('Project.TCombobox', fieldbackground=[('readonly', '#24323D')], foreground=[('readonly', '#E2EAF0')])
-        body = tk.Frame(root, bg='#101820')
+        self.layout = tk.Frame(root, bg='#101820')
+        self.layout.pack(fill='both', expand=True)
+        left = tk.Frame(self.layout, bg='#101820', width=500)
+        left.pack(side='left', fill='y')
+        left.pack_propagate(False)
+        body = tk.Frame(left, bg='#101820')
         body.pack(fill='both', expand=True, padx=24, pady=(20, 14))
         top = tk.Frame(body, bg='#101820')
         top.pack(fill='x')
@@ -89,6 +99,14 @@ class Panel:
         self.status.pack(anchor='w')
         self.detail = self.label(card, '', '#B6C4CF', 9, bg='#1B2731', wrap=375)
         self.detail.pack(anchor='w', pady=(3, 0))
+        preview_row = tk.Frame(card, bg='#1B2731')
+        preview_row.pack(fill='x', pady=(4, 0))
+        self.preview = self.label(preview_row, 'CLI 出口参考分：尚未检测', '#B6C4CF', 9, bg='#1B2731')
+        self.preview.pack(side='left')
+        self.risk_toggle = ttk.Button(preview_row, text='风险详情 ›', style='Quiet.TButton', command=self.toggle_risk)
+        self.risk_toggle.pack(side='right')
+        self.risk_open = False
+        self.build_risk_panel()
         actions = tk.Frame(body, bg='#101820')
         actions.pack(fill='x', pady=(13, 0))
         actions.columnconfigure((0, 1), weight=1, uniform='action')
@@ -244,22 +262,162 @@ class Panel:
             if not Path(project['path']).is_dir():
                 self.show('工作目录不存在', project['path'], '#FFBB9E')
                 return
+        if kind == 'status':
+            self.refresh_preview()
         self.busy = True
         self.update_controls()
         text = {'launch': '正在检测网页与 CLI 出口…', 'web_check': '正在检测网页出口…', 'cli_check': '正在检测 CLI 的 API 出口…', 'stop': '正在结束 CLI 并复查连接…', 'status': '正在检查本机 CLI…'}[kind]
         self.show(text, '请等检查完成。', '#B7D7EA')
         threading.Thread(target=self.worker, args=(kind, project, self.threshold), daemon=True).start()
 
+    GOOD, FAIR, BAD, NEUTRAL = '#A8EBC1', '#FFD08A', '#FF858A', '#97AAB9'
+
+    def build_risk_panel(self):
+        bg = '#15212B'
+        self.side = tk.Frame(self.layout, bg=bg, padx=15, pady=12)
+        head = tk.Frame(self.side, bg=bg)
+        head.pack(fill='x')
+        self.label(head, '出口风险详情', '#F3F6F8', 14, bg=bg, bold=True).pack(side='left')
+        ttk.Button(head, text='收起 ‹', style='Quiet.TButton', command=self.toggle_risk).pack(side='right')
+        self.label(self.side, 'CLI API 出口 · Net.Coffee 参考数据', self.NEUTRAL, 9, bg=bg).pack(anchor='w')
+        self.score_badge = self.label(self.side, '— / 100', self.NEUTRAL, 23, bg=bg, bold=True)
+        self.score_badge.pack(anchor='w')
+        self.score_bar = tk.Canvas(self.side, width=288, height=8, bg=bg, bd=0, highlightthickness=0)
+        self.score_bar.pack(anchor='w', pady=(3, 0))
+        for left, right, color in ((0, 144, self.BAD), (144, 230, self.FAIR), (230, 288, self.GOOD)):
+            self.score_bar.create_rectangle(left, 2, right, 7, fill=color, outline='')
+        self.label(self.side, '0                   50           80       100', self.NEUTRAL, 8, bg=bg).pack(anchor='w')
+        self.risk_values = {}
+        for heading, rows in (
+            ('启动检查', [('ip', '地址类型'), ('region', '国家 / 地区'), ('tor', 'Tor'), ('abuse', '滥用记录')]),
+            ('其他信号 · 仅供参考', [('vpn', 'VPN / 代理'), ('hosting', '机房 / 住宅'), ('crawler', '爬虫')]),
+        ):
+            self.label(self.side, heading, '#DCE6EB', 10, bg=bg, bold=True).pack(anchor='w', pady=(5, 1))
+            for key, label in rows:
+                row = tk.Frame(self.side, bg=bg)
+                row.pack(fill='x')
+                self.label(row, label, '#B6C4CF', 9, bg=bg).pack(side='left')
+                v = self.label(row, '—', self.NEUTRAL, 9, bg=bg, bold=True)
+                v.pack(side='right')
+                self.risk_values[key] = v
+        latency_header = tk.Frame(self.side, bg=bg)
+        latency_header.pack(fill='x', pady=(5, 1))
+        self.label(latency_header, 'HTTPS 首字节耗时', '#DCE6EB', 10, bg=bg, bold=True).pack(side='left')
+        self.latency_button = ttk.Button(latency_header, text='测延迟', style='Quiet.TButton', command=self.test_latency)
+        self.latency_button.pack(side='right')
+        self.latency_values = {}
+        for host in ('claude.ai', 'api.anthropic.com'):
+            row = tk.Frame(self.side, bg=bg)
+            row.pack(fill='x')
+            self.label(row, host, '#B6C4CF', 9, bg=bg).pack(side='left')
+            v = self.label(row, '未测试', self.NEUTRAL, 9, bg=bg, bold=True)
+            v.pack(side='right')
+            self.latency_values[host] = v
+
+    def toggle_risk(self):
+        self.risk_open = not self.risk_open
+        if self.risk_open:
+            self.side.pack(side='left', fill='both', expand=True, padx=(0, 13), pady=12)
+            self.risk_toggle.configure(text='风险详情 ‹')
+        else:
+            self.side.pack_forget()
+            self.risk_toggle.configure(text='风险详情 ›')
+        self.root.geometry('850x485' if self.risk_open else '500x478')
+
+    def render_risk(self, data):
+        score = gate.trust_score(data) if data is not None else None
+        tone = self.NEUTRAL if score is None else self.GOOD if score >= 80 else self.FAIR if score >= 50 else self.BAD
+        self.score_badge.configure(text='— / 100' if score is None else f'{score:g} / 100', fg=tone)
+        self.score_bar.delete('marker')
+        if score is not None:
+            x = min(285, max(3, round(score * 2.88)))
+            self.score_bar.create_line(x, 0, x, 8, fill='#F3F6F8', width=2, tags='marker')
+        for w in self.risk_values.values():
+            w.configure(text='—', fg=self.NEUTRAL)
+        if data is None:
+            return
+
+        def set_value(key, text, color):
+            self.risk_values[key].configure(text=text, fg=color)
+
+        def flag(key):
+            v = data.get(key)
+            return '是' if v is True else '否' if v is False else '未知'
+
+        cc = data.get('countryCode')
+        region = gate.region_status(cc)
+        set_value('ip', '公网 IPv4', self.GOOD)
+        set_value('region', '未知' if region == 'unknown' else cc.upper() + (' · 受限' if region == 'restricted' else ' · 未命中限制'),
+                  {'allowed': self.GOOD, 'restricted': self.BAD, 'unknown': self.NEUTRAL}[region])
+        for target, key, yes_color in (('tor', 'is_tor', self.BAD), ('abuse', 'is_abuser', self.BAD), ('crawler', 'is_crawler', self.FAIR)):
+            marker = flag(key)
+            set_value(target, marker, {'是': yes_color, '否': self.GOOD, '未知': self.NEUTRAL}[marker])
+        for target, fields in (('vpn', ('is_vpn', 'is_proxy')), ('hosting', ('is_datacenter', 'isResidential'))):
+            a, b = map(flag, fields)
+            if target == 'vpn':
+                color = self.FAIR if '是' in (a,b) else self.GOOD if a == b == '否' else self.NEUTRAL
+            else:
+                color = self.FAIR if a == '是' else self.GOOD if b == '是' else self.NEUTRAL
+            set_value(target, f'{a} / {b}', color)
+
+    def test_latency(self):
+        if self.latency_running:
+            return
+        self.latency_running = True
+        self.latency_button.state(['disabled'])
+        for value in self.latency_values.values():
+            value.configure(text='检测中…', fg=self.NEUTRAL)
+        threading.Thread(target=self.latency_worker, daemon=True).start()
+
+    def latency_worker(self):
+        def measure(host):
+            try:
+                return gate.https_latency_ms(f'https://{host}/cdn-cgi/trace')
+            except Exception:
+                return None
+        hosts = ('claude.ai', 'api.anthropic.com')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.latencies.put(dict(zip(hosts, pool.map(measure, hosts))))
+
+    def refresh_preview(self):
+        if self.preview_running:
+            return
+        self.preview_running = True
+        self.preview.configure(text='CLI 出口参考分：检测中…')
+        self.render_risk(None)
+        threading.Thread(target=self.preview_worker, daemon=True).start()
+
+    def preview_worker(self):
+        try:
+            data = gate.preview_cli_risk()
+            score = gate.trust_score(data)
+            text = 'CLI 出口参考分：无评分' if score is None else f'CLI 出口参考分：{score:g}/100'
+        except Exception:
+            text = 'CLI 出口参考分：未取得'
+            data = None
+        self.previews.put((f'{text}  ·  {datetime.datetime.now():%H:%M:%S}', data))
+
     def worker(self, kind, project=None, threshold=None):
         try:
             if kind in ('launch', 'web_check', 'cli_check'):
                 checks = {'launch': [('网页', gate.check), ('CLI API', gate.check_cli)],
                           'web_check': [('网页', gate.check)], 'cli_check': [('CLI API', gate.check_cli)]}[kind]
-                results = []
-                for label, probe in checks:
+                def capture(probe):
                     try:
-                        score, country = probe(threshold=threshold)
+                        return probe(threshold=threshold), None
                     except Exception as exc:
+                        return None, exc
+
+                if kind == 'launch':
+                    # Independent routes; run both fresh checks concurrently.
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        pending = [pool.submit(capture, probe) for _, probe in checks]
+                        outcomes = [future.result() for future in pending]
+                else:
+                    outcomes = [capture(checks[0][1])]
+                results = []
+                for (label, _), (sample, exc) in zip(checks, outcomes):
+                    if exc is not None:
                         reason = str(exc) if isinstance(exc, ValueError) else '检测超时、网络异常或评分无效。'
                         title = f'{label} 检测未通过'
                         if kind == 'launch':
@@ -270,6 +428,7 @@ class Panel:
                                 title += ' · 未启动 CLI'
                         self.messages.put((title, reason[:130], '#FFBB9E'))
                         return
+                    score, country = sample
                     results.append(f'{label} IPv4 · {score}/100 · {country.upper()}')
                 if kind == 'launch':
                     subprocess.Popen(gate.resume_command(), cwd=project['path'], creationflags=subprocess.CREATE_NEW_CONSOLE)
@@ -294,6 +453,24 @@ class Panel:
         self.detail.configure(text=detail)
 
     def poll(self):
+        try:
+            preview = self.previews.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self.preview_running = False
+            self.preview.configure(text=preview[0])
+            self.render_risk(preview[1])
+        try:
+            latency = self.latencies.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            for host, ms in latency.items():
+                color = self.BAD if ms is None or ms >= 500 else self.FAIR if ms >= 250 else self.GOOD
+                self.latency_values[host].configure(text='未能测得' if ms is None else f'{ms} ms', fg=color)
+            self.latency_running = False
+            self.latency_button.state(['!disabled'])
         try:
             entry = self.messages.get_nowait()
         except queue.Empty:

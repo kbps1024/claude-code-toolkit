@@ -1,9 +1,27 @@
 ﻿param([switch]$StopCli)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$tracked = @{}
 $resolved = Get-Command -Name claude.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
 $cliPaths = @((Join-Path $env:USERPROFILE '.local\bin\claude.exe'), $resolved) | Where-Object { $_ }
+if (-not $StopCli) {
+    # The regular status card only needs the native CLI executable count. No WMI,
+    # process tree, connection table, or attempt to stop anything in this mode.
+    $count = 0
+    $uncertain = 0
+    foreach ($process in [Diagnostics.Process]::GetProcessesByName('claude')) {
+        try {
+            $path = $process.MainModule.FileName
+            if ($path -in $cliPaths) { $count++ }
+        } catch {
+            if (-not $process.HasExited) { $uncertain++ }
+        } finally {
+            $process.Dispose()
+        }
+    }
+    [pscustomobject]@{ mode='quick'; processes=$count; uncertain=$uncertain } | ConvertTo-Json -Compress
+    return
+}
+$tracked = @{}
 $previousClear = 0
 function Get-View {
     $all = @(Get-CimInstance Win32_Process)
@@ -31,6 +49,7 @@ function Get-View {
     return @{Members=$members; Roots=$roots}
 }
 function Get-OpenTcpCount {
+    if ($tracked.Count -eq 0) { return 0 }
     # TimeWait is normal after a socket closes and is not a live session.
     $connections = @(Get-NetTCPConnection -ErrorAction Stop)
     return @($connections | Where-Object {

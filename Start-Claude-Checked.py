@@ -2,6 +2,8 @@ import ipaddress
 import json
 import os
 import shutil
+import re
+import uuid
 from pathlib import Path
 import subprocess
 import sys
@@ -93,30 +95,111 @@ def resume_directory():
     return Path.cwd()
 
 
-def resume_command():
-    powershell = Path(os.environ['SystemRoot']) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
+def project_has_sessions(project):
+    configured = os.environ.get('CLAUDE_CONFIG_DIR')
+    path = Path(project).resolve()
+    config = Path(os.path.expandvars(configured)).expanduser() if configured else Path.home() / '.claude'
+    if not config.is_absolute():
+        config = path / config
+    projects = config / 'projects'
+    keys = {re.sub(r'[^A-Za-z0-9-]', '-', str(v)) for v in (Path(project).absolute(), path)}
+    try:
+        for folder in projects.iterdir():
+            if not folder.is_dir() or folder.name.casefold() not in {k.casefold() for k in keys}:
+                continue
+            for entry in folder.glob('*.jsonl'):
+                try:
+                    uuid.UUID(entry.stem)
+                    if entry.is_file() and entry.stat().st_size:
+                        return True
+                except (ValueError, OSError):
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+def powershell_executable():
+    return Path(os.environ['SystemRoot']) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
+
+
+def resume_command(project=None, *, new=False):
     executable = str(CLI).replace("'", "''")
-    return [str(powershell), '-NoLogo', '-NoProfile', '-Command', f"& '{executable}' --resume"]
+    args = '' if new or (project is not None and not project_has_sessions(project)) else ' --resume'
+    return [str(powershell_executable()), '-NoLogo', '-NoProfile', '-Command', f"& '{executable}'{args}"]
+
+
+def compare_network_routes(only=None):
+    script = Path(__file__).with_name('Test-Claude-Network.ps1')
+    expected = {'proxy', 'system'} if only is None else {only}
+    cmd = [str(powershell_executable()), '-NoLogo', '-NoProfile', '-NonInteractive', '-File', str(script), '-Json']
+    if only is not None:
+        cmd += ['-Only', only]
+    run = subprocess.run(cmd, cwd=Path.home(), capture_output=True,
+                         creationflags=subprocess.CREATE_NO_WINDOW, timeout=38 if only is None else 21)
+    if run.returncode:
+        raise RuntimeError('后台探测无法运行。请检查 curl.exe 或本机代理配置。')
+    rows = json.loads(run.stdout)
+    if not isinstance(rows, list) or len(rows) != len(expected) or {row['id'] for row in rows} != expected:
+        raise ValueError('invalid probe result')
+    return rows
+
+
+def route_block_reason(row, threshold):
+    if row.get('error') or not str(row.get('http', '')).startswith('2'):
+        return row.get('error') or 'HTTPS 探测未通过'
+    try:
+        ip = ipaddress.ip_address(row.get('ip'))
+    except ValueError:
+        return '未取得有效出口 IP'
+    if ip.version != 4 or not ip.is_global or ip.is_multicast:
+        return '不是公网 IPv4'
+    risk = row.get('risk')
+    if not isinstance(risk, dict) or trust_score(risk) is None:
+        return '未取得有效评分'
+    score = trust_score(risk)
+    if score < 80 or score <= threshold:
+        return f'{score:g}/100 · 未达绿色门槛（≥80 且 >{threshold}）'
+    if region_status(risk.get('countryCode')) != 'allowed':
+        return '地区未知或命中限制名单'
+    if risk.get('is_tor') is True or risk.get('is_abuser') is True:
+        return '检测到 Tor 或滥用记录'
+    return None
 
 
 def main(dry_run=False):
-    print('Checking Claude.ai egress and net.coffee trust score...', flush=True)
+    if dry_run:
+        print('Checking Claude.ai egress and Net.Coffee trust score...', flush=True)
+        try:
+            score, country = check()
+        except Exception as exc:
+            print(f'BLOCK: {exc}', flush=True)
+            return 2
+        print(f'PASS: public IPv4; trust score {score}/100 ({country}).', flush=True)
+        return 0
     try:
-        score, country = check()
-        if not dry_run:
-            cli_score, cli_country = check_cli()
-            print(f'PASS: CLI API IPv4; trust score {cli_score}/100 ({cli_country.upper()}).', flush=True)
+        require_default_cli_backend()
+        threshold = load_threshold()
+        first, = compare_network_routes('proxy')
+        if reason := route_block_reason(first, threshold):
+            print(f'BLOCK: {reason}; PowerShell route not tested.', flush=True)
+            return 2
+        second, = compare_network_routes('system')
+        rows = [first, second]
+        reasons = {row['id']: route_block_reason(row, threshold) for row in rows}
+        for row in rows:
+            print(f"{row['label']}: {reasons[row['id']] or 'PASS'}", flush=True)
+        if any(reasons.values()):
+            if not reasons['proxy'] and reasons['system']:
+                print('If your network allows it, enable TUN and retest.', flush=True)
+            return 2
+        if not CLI.is_file():
+            raise ValueError('Claude Code CLI executable not found.')
+        directory = resume_directory()
     except Exception as exc:
         print(f'BLOCK: {exc}', flush=True)
-        if not dry_run:
-            try:
-                os.startfile(PAGE)
-            except OSError:
-                print(f'Open manually: {PAGE}', flush=True)
-            time.sleep(3)
         return 2
-    print(f'PASS: public IPv4; trust score {score}/100 ({country}).', flush=True)
-    return 0 if dry_run else subprocess.call(resume_command(), cwd=resume_directory())
+    return subprocess.call(resume_command(directory), cwd=directory)
 
 
 def require_default_cli_backend():

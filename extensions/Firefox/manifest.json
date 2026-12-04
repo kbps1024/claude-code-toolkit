@@ -1,0 +1,1 @@
+{"manifest_version":3,"name":"Claude 站点数据清理","version":"1.0.0","permissions":["browsingData"],"incognito":"not_allowed","action":{"default_popup":"popup.html","default_title":"Claude 站点数据清理"},"browser_specific_settings":{"gecko":{"id":"claude-site-cleanup@local-toolkit.invalid","data_collection_permissions":{"required":["none"]}}}}

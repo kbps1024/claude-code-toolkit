@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*.zip
+*.7z
+*.tar.gz
+*.log
+.env*
+settings.json
+projects.json

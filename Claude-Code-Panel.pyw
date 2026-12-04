@@ -1,0 +1,315 @@
+import ctypes
+import datetime
+import importlib.util
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, simpledialog, ttk
+
+from claude_panel_tray import Tray
+from claude_browser_cleanup import show_browser_cleanup
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location('ip_gate', HERE / 'Start-Claude-Checked.py')
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+PS = Path(os.environ['SystemRoot']) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
+TITLE = 'Claude Code 控制台'
+PROJECT_FILE = Path(os.environ['LOCALAPPDATA']) / 'ClaudeCodeIPCheck' / 'projects.json'
+DEFAULT_PROJECTS = []
+
+
+def load_projects():
+    try:
+        data = json.loads(PROJECT_FILE.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return DEFAULT_PROJECTS.copy(), 0
+    if not isinstance(data, dict) or not isinstance(data.get('projects'), list):
+        raise ValueError('项目列表格式无效。')
+    projects = data['projects']
+    if not all(isinstance(p, dict) and all(isinstance(p.get(k), str) and p[k] for k in ('name', 'path')) and Path(p['path']).is_absolute() for p in projects):
+        raise ValueError('项目名称或路径无效。')
+    index = data.get('selected', 0)
+    return projects, min(max(index if type(index) is int else 0, 0), len(projects) - 1)
+
+
+def save_projects(projects, index):
+    PROJECT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp = PROJECT_FILE.with_suffix('.tmp')
+    temp.write_text(json.dumps({'projects': projects, 'selected': index}, ensure_ascii=False, indent=2), encoding='utf-8')
+    temp.replace(PROJECT_FILE)
+
+
+
+def read_state(stop=False):
+    args = [str(PS), '-NoLogo', '-NoProfile', '-NonInteractive', '-File', str(HERE / 'Get-Claude-ConnectionState.ps1')]
+    if stop:
+        args.append('-StopCli')
+    result = subprocess.run(args, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=35)
+    if result.returncode:
+        raise RuntimeError('Windows 未能完成进程或 TCP 检查（退出码 %s）。' % result.returncode)
+    return json.loads(result.stdout)
+
+
+class Panel:
+    def __init__(self, root):
+        self.root = root
+        self.messages = queue.Queue()
+        self.busy = False
+        root.title(TITLE)
+        root.geometry('490x423')
+        root.resizable(False, False)
+        root.configure(bg='#101820')
+        style = ttk.Style(root)
+        style.theme_use('clam')
+        for name, color, hover, ink in [('Primary', '#81DBC9', '#A0E9DA', '#10231F'), ('Stop', '#44312D', '#573C35', '#FFCFBE'), ('Quiet', '#24323D', '#2F414F', '#E2EAF0')]:
+            key = name + '.TButton'
+            style.configure(key, font=('Microsoft YaHei UI', 10), background=color, foreground=ink, padding=(11, 8), borderwidth=0, focuscolor=color)
+            style.map(key, background=[('disabled', '#29343C'), ('active', hover)], foreground=[('disabled', '#81909B')])
+        style.configure('Project.TCombobox', font=('Microsoft YaHei UI', 10), arrowsize=14, padding=6)
+        style.map('Project.TCombobox', fieldbackground=[('readonly', '#24323D')], foreground=[('readonly', '#E2EAF0')])
+        body = tk.Frame(root, bg='#101820')
+        body.pack(fill='both', expand=True, padx=24, pady=(20, 14))
+        self.label(body, '本机 CLI  ·  网络切换助手', '#81DBC9', 10).pack(anchor='w')
+        self.label(body, 'Claude Code', '#F3F6F8', 26, bold=True).pack(anchor='w', pady=(2, 10))
+        card = tk.Frame(body, bg='#1B2731', padx=13, pady=10)
+        card.pack(fill='x')
+        self.status = self.label(card, '检查中…', '#F3F6F8', 13, bg='#1B2731', bold=True)
+        self.status.pack(anchor='w')
+        self.detail = self.label(card, '', '#B6C4CF', 9, bg='#1B2731', wrap=375)
+        self.detail.pack(anchor='w', pady=(3, 0))
+        actions = tk.Frame(body, bg='#101820')
+        actions.pack(fill='x', pady=(13, 0))
+        actions.columnconfigure((0, 1), weight=1, uniform='action')
+        launch_group = tk.Frame(actions, bg='#101820')
+        launch_group.grid(row=0, column=0, sticky='ew', padx=(0, 5))
+        self.start = ttk.Button(launch_group, text='检测网络并启动', style='Primary.TButton', command=lambda: self.work('launch'))
+        self.stop = ttk.Button(actions, text='结束全部 CLI 并确认断连', style='Stop.TButton', command=lambda: self.work('stop'))
+        self.start.pack(side='left', fill='x', expand=True)
+        self.check_menu = tk.Menu(root, tearoff=False, bg='#24323D', fg='#E2EAF0', activebackground='#81DBC9', activeforeground='#10231F', font=('Microsoft YaHei UI', 10))
+        self.check_menu.add_command(label='仅检测 · 网页出口', command=lambda: self.work('web_check'))
+        self.check_menu.add_command(label='仅 CLI 检测 · API 出口', command=lambda: self.work('cli_check'))
+        self.dropdown = ttk.Button(launch_group, text='▾', width=2, style='Primary.TButton', command=self.open_check_menu)
+        self.dropdown.pack(side='right', fill='y', padx=(1, 0))
+        self.stop.grid(row=0, column=1, sticky='ew', padx=(5, 0))
+        footer = tk.Frame(body, bg='#101820')
+        footer.pack(fill='x', pady=(9, 0))
+        self.tray = None
+        self.refresh = ttk.Button(footer, text='刷新状态', style='Quiet.TButton', command=lambda: self.work('status'))
+        self.refresh.pack(side='left')
+        ttk.Button(footer, text='打开检测网页', style='Quiet.TButton', command=self.open_page).pack(side='left', padx=(8, 0))
+        ttk.Button(footer, text='清理浏览器', style='Quiet.TButton', command=lambda: show_browser_cleanup(root, self.show)).pack(side='left', padx=(8, 0))
+        ttk.Button(footer, text='最小化到托盘', style='Quiet.TButton', command=self.hide_to_tray).pack(side='right')
+        projects_box = tk.Frame(body, bg='#1B2731', padx=12, pady=9)
+        projects_box.pack(fill='x', pady=(12, 0))
+        self.label(projects_box, '工作目录  ·  选好后点「检测网络并启动」', '#E2EAF0', 10, bg='#1B2731', bold=True).pack(anchor='w')
+        row = tk.Frame(projects_box, bg='#1B2731')
+        row.pack(fill='x', pady=(5, 0))
+        self.project_select = ttk.Combobox(row, state='readonly', width=18, style='Project.TCombobox', font=('Microsoft YaHei UI', 10))
+        self.project_select.pack(side='left', fill='x', expand=True)
+        self.project_select.bind('<<ComboboxSelected>>', self.select_project)
+        self.add = ttk.Button(row, text='添加', style='Quiet.TButton', command=self.add_project)
+        self.remove = ttk.Button(row, text='移除', style='Quiet.TButton', command=self.remove_project)
+        self.add.pack(side='left', padx=(6, 0))
+        self.remove.pack(side='left', padx=(5, 0))
+        self.project_path = self.label(projects_box, '', '#B6C4CF', 9, bg='#1B2731', wrap=410)
+        self.project_path.pack(anchor='w', pady=(3, 0))
+        try:
+            self.projects, index = load_projects()
+            self.project_error = None
+        except (ValueError, OSError) as exc:
+            self.projects, index = [], -1
+            self.project_error = f'无法读取项目列表：{exc}'
+        self.render_projects(index)
+        root.after(100, self.poll)
+        self.work('status')
+
+    def render_projects(self, index):
+        self.project_select.configure(values=[f'{i + 1}. {p["name"]}' for i, p in enumerate(self.projects)])
+        if 0 <= index < len(self.projects):
+            self.project_select.current(index)
+            self.project_path.configure(text=self.projects[index]['path'])
+        else:
+            self.project_select.set('尚未选择项目')
+            self.project_path.configure(text=self.project_error or '添加工作目录即可启动该项目的会话列表。')
+        self.update_controls()
+
+    def update_controls(self):
+        selected = 0 <= self.project_select.current() < len(self.projects)
+        for button, blocked in [(self.start, not selected), (self.dropdown, False), (self.stop, False), (self.refresh, False), (self.add, bool(self.project_error)), (self.remove, not selected)]:
+            button.state(['disabled' if self.busy or blocked else '!disabled'])
+        self.project_select.configure(state='disabled' if self.busy else 'readonly')
+
+    def apply_projects(self, projects, index):
+        try:
+            save_projects(projects, index)
+        except OSError as exc:
+            self.show('无法保存项目列表', str(exc), '#FFBB9E')
+            return False
+        self.projects = projects
+        self.render_projects(index)
+        return True
+
+    def select_project(self, _event=None):
+        index = self.project_select.current()
+        if 0 <= index < len(self.projects):
+            self.render_projects(index)
+            self.apply_projects(self.projects, index)
+
+    def add_project(self):
+        raw = filedialog.askdirectory(parent=self.root, title='选择工作目录', mustexist=True)
+        if not raw:
+            return
+        path = Path(raw).resolve()
+        name = simpledialog.askstring('项目全名', '给这个工作目录填写一个项目名称：', initialvalue=path.name or str(path), parent=self.root)
+        if not name or not name.strip():
+            return
+        updated = self.projects.copy()
+        index = next((i for i, p in enumerate(updated) if os.path.normcase(p['path']) == os.path.normcase(str(path))), len(updated))
+        updated[index:index+1] = [{'name': name.strip(), 'path': str(path)}]
+        self.apply_projects(updated, index)
+
+    def remove_project(self):
+        index = self.project_select.current()
+        if 0 <= index < len(self.projects):
+            updated = self.projects[:index] + self.projects[index+1:]
+            self.apply_projects(updated, min(index, len(updated)-1))
+
+    def open_check_menu(self):
+        try:
+            self.check_menu.tk_popup(self.dropdown.winfo_rootx() - 90, self.dropdown.winfo_rooty() + self.dropdown.winfo_height())
+        finally:
+            self.check_menu.grab_release()
+
+    def open_page(self):
+        try:
+            os.startfile(gate.PAGE)
+        except OSError:
+            self.show('未能打开检测网页', gate.PAGE, '#FFBB9E')
+
+    def hide_to_tray(self):
+        try:
+            if self.tray is not None and self.tray.hide():
+                return
+        except OSError:
+            pass
+        self.show('托盘暂不可用', '可用标题栏按钮最小化到任务栏。', '#FFBB9E')
+
+    @staticmethod
+    def label(parent, text, fg, size, bg='#101820', bold=False, wrap=0):
+        return tk.Label(parent, text=text, bg=bg, fg=fg, font=('Microsoft YaHei UI', size, 'bold' if bold else 'normal'), anchor='w', justify='left', wraplength=wrap)
+
+    def work(self, kind):
+        if self.busy:
+            return
+        project = None
+        if kind == 'launch':
+            index = self.project_select.current()
+            if not 0 <= index < len(self.projects):
+                return
+            project = self.projects[index].copy()
+            if not Path(project['path']).is_dir():
+                self.show('工作目录不存在', project['path'], '#FFBB9E')
+                return
+        self.busy = True
+        self.update_controls()
+        text = {'launch': '正在检测网页与 CLI 出口…', 'web_check': '正在检测网页出口…', 'cli_check': '正在检测 CLI 的 API 出口…', 'stop': '正在结束 CLI 并复查连接…', 'status': '正在检查本机 CLI…'}[kind]
+        self.show(text, '请等检查完成。', '#B7D7EA')
+        threading.Thread(target=self.worker, args=(kind, project), daemon=True).start()
+
+    def worker(self, kind, project=None):
+        try:
+            if kind in ('launch', 'web_check', 'cli_check'):
+                checks = {'launch': [('网页', gate.check), ('CLI API', gate.check_cli)],
+                          'web_check': [('网页', gate.check)], 'cli_check': [('CLI API', gate.check_cli)]}[kind]
+                results = []
+                for label, probe in checks:
+                    try:
+                        score, country = probe()
+                    except Exception as exc:
+                        reason = str(exc) if isinstance(exc, ValueError) else '检测超时、网络异常或评分无效。'
+                        title = f'{label} 检测未通过'
+                        if kind == 'launch':
+                            try:
+                                os.startfile(gate.PAGE)
+                                title += ' · 已打开检测网页'
+                            except OSError:
+                                title += ' · 未启动 CLI'
+                        self.messages.put((title, reason[:130], '#FFBB9E'))
+                        return
+                    results.append(f'{label} IPv4 · {score}/100 · {country.upper()}')
+                if kind == 'launch':
+                    subprocess.Popen(gate.resume_command(), cwd=project['path'], creationflags=subprocess.CREATE_NEW_CONSOLE)
+                    title = f'正在打开会话 · {project["name"][:24]}'
+                else:
+                    title = f'{checks[0][0]} 检测通过 · 未启动 CLI'
+                self.messages.put((title, '\n'.join(results), '#81DBC9'))
+                return
+            info = read_state(kind == 'stop')
+            now = datetime.datetime.now().strftime('%H:%M:%S')
+            if info['clear']:
+                title = '已确认：CLI 已断开' if kind == 'stop' else '未发现运行中的本机 CLI'
+                self.messages.put((title, f'{now} · CLI 进程 0 · 活跃 TCP 连接 0', '#81DBC9'))
+            else:
+                title = '未能确认断连' if kind == 'stop' else '本机 CLI 正在运行或断连中'
+                self.messages.put((title, f'{now} · 相关进程 {info["processes"]} · 活跃 TCP {info["tcp"]}', '#FFBB9E'))
+        except Exception as exc:
+            self.messages.put(('操作未完成', str(exc)[:160], '#FFBB9E'))
+
+    def show(self, title, detail, color):
+        self.status.configure(text=title, fg=color)
+        self.detail.configure(text=detail)
+
+    def poll(self):
+        try:
+            entry = self.messages.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self.show(*entry)
+            self.busy = False
+            self.update_controls()
+        self.root.after(100, self.poll)
+
+
+def main():
+    api = ctypes.WinDLL('kernel32', use_last_error=True)
+    api.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    api.CreateMutexW.restype = ctypes.c_void_p
+    mutex = api.CreateMutexW(None, False, r'Local\ClaudeCodeIpCheckPanel')
+    if not mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:
+        ui = ctypes.WinDLL('user32')
+        ui.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        ui.FindWindowW.restype = ctypes.c_void_p
+        handle = ui.FindWindowW(None, TITLE)
+        if handle:
+            ui.PostMessageW(ctypes.c_void_p(handle), Tray.MSG + 1, 0, 0)
+        return
+    root = tk.Tk()
+    panel = Panel(root)
+    def close():
+        if panel.busy:
+            if panel.tray is None or not panel.tray.active:
+                root.iconify()
+            return
+        if panel.tray is not None:
+            panel.tray.dispose()
+        root.destroy()
+
+    try:
+        panel.tray = Tray(root, close)
+    except OSError:
+        pass
+    root.protocol('WM_DELETE_WINDOW', close)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()
